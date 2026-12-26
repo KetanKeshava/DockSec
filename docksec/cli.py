@@ -155,6 +155,59 @@ def _apply_disabled_rules(results, disabled_rules, output):
     return removed
 
 
+def build_parser() -> argparse.ArgumentParser:
+    """The parser of the scan CLI."""
+    from docksec.enums import LLMProvider
+    parser = argparse.ArgumentParser(
+        description='Docker Security Analysis Tool',
+        epilog="Other commands: 'docksec doctor' checks the local setup; "
+               "'docksec install-skill' writes AI-assistant skill files; "
+               "'docksec completion' prints a shell completion script.",
+    )
+    parser.add_argument('dockerfile', nargs='?', help='Path to the Dockerfile to analyze (optional when using --image-only or --compose)')
+    parser.add_argument('-i', '--image', help='Docker image name to scan')
+    parser.add_argument('-c', '--compose', nargs='?', const='auto', help='Path to docker-compose file to scan. If no path is provided, auto-detects in current directory.')
+    parser.add_argument('--ai-only', action='store_true', help='Run only AI-based recommendations (requires Dockerfile)')
+    parser.add_argument('--scan-only', action='store_true', help='Run only Dockerfile/image scanning (requires --image)')
+    parser.add_argument('--image-only', action='store_true', help='Scan only the Docker image without Dockerfile analysis')
+    parser.add_argument('--provider', choices=LLMProvider.values(),
+                       help='LLM provider to use (default: openai, can also set LLM_PROVIDER env var)')
+    parser.add_argument('--model', help='Model name to use (e.g., gpt-4o, claude-haiku-4-5, gemini-3.8-flash, llama3.1)')
+    parser.add_argument('--compact-output', action='store_true', help='Use compact output format (less verbose)')
+    parser.add_argument('--severity', help='Comma-separated severity levels to scan for (default: CRITICAL,HIGH; or set DOCKSEC_DEFAULT_SEVERITY)')
+    parser.add_argument('--fail-on', dest='fail_on', metavar='SEVERITY', help='Exit with code 1 if any finding is at or above this severity (CRITICAL, HIGH, MEDIUM, or LOW)')
+    parser.add_argument('--format', dest='format', help='Comma-separated report formats to write: json, csv, pdf, html, markdown (default: all)')
+    parser.add_argument('--output-dir', dest='output_dir', metavar='DIR', help='Directory to write reports to (default: ~/.docksec/results or DOCKSEC_RESULTS_DIR)')
+    parser.add_argument('--json', dest='json_stdout', action='store_true', help='Print scan results as JSON to stdout (no report files unless --format is also given)')
+    parser.add_argument('--sarif', dest='sarif', action='store_true', help='Write a SARIF 2.1.0 report for GitHub Code Scanning and other SARIF-compatible tools')
+    parser.add_argument('--sbom', dest='sbom', action='store_true', help='Write an SBOM of the scanned image for supply-chain tooling (requires an image; see --sbom-format)')
+    parser.add_argument('--sbom-format', dest='sbom_format',
+                        choices=['cyclonedx', 'spdx'],
+                        help='SBOM format to write with --sbom: cyclonedx '
+                             '(.cdx.json, default) or spdx (.spdx.json)')
+    parser.add_argument('--offline', dest='offline', action='store_true', default=None, help='Run without network access: use the local Trivy DB (no DB update) and skip AI analysis')
+    parser.add_argument('--fix', dest='fix', action='store_true', help='Apply the safe subset of the suggested Dockerfile changes, keep a .bak, and re-scan to show the delta. Refuses to run on a dirty git working tree unless --force is given.')
+    parser.add_argument('--dry-run', dest='dry_run', action='store_true', help='With --fix, print the diff without writing anything')
+    parser.add_argument('--force', dest='force', action='store_true', help='With --fix, apply changes even when the git working tree has uncommitted changes to the target file')
+    parser.add_argument('--no-epss', dest='no_epss', action='store_true', default=None, help='Skip the EPSS exploitation-likelihood lookup and rank findings by severity alone (only CVE IDs are ever sent; implied by --offline)')
+    parser.add_argument('--incomplete-policy', dest='incomplete_policy', choices=['warn', 'fail'], default='warn', help="What to do when a scanner could not run: 'warn' reports the gap and continues (default), 'fail' exits 3 so CI cannot pass on an incomplete scan")
+    parser.add_argument('--no-redact', dest='no_redact', action='store_true', default=None, help='Do not mask secret-looking values before sending file content to the AI provider')
+    parser.add_argument('--no-cache', dest='no_cache', action='store_true', default=None, help='Bypass the scan results cache and force a fresh scan')
+    parser.add_argument('--ignore-file', dest='ignore_file', metavar='FILE', help='Path to an ignore file listing findings to suppress (default: .docksec-ignore.yml in the current directory, if present)')
+    parser.add_argument('--export-vex', dest='export_vex', metavar='FILE', help='Write the active ignore-file waivers as an OpenVEX document to FILE and exit (needs --ignore-file or a .docksec-ignore.yml, plus -i IMAGE or a Dockerfile to record as the product)')
+    parser.add_argument('--baseline', dest='baseline', metavar='FILE', help='Path to a baseline file; with --fail-on, only findings not present in the baseline trigger the gate')
+    parser.add_argument('--update-baseline', dest='update_baseline', action='store_true', help='Write the current scan findings to --baseline instead of gating against it')
+    parser.add_argument('--config', dest='config_file', metavar='FILE', help='Path to a DockSec config file (default: nearest .docksec.yml, searching up to the repository root)')
+    parser.add_argument('--no-config', dest='no_config', action='store_true', help='Ignore any .docksec.yml and use only flags, environment variables, and defaults')
+    parser.add_argument('--print-config-schema', dest='print_config_schema', action='store_true', help='Print the JSON Schema for .docksec.yml to stdout and exit')
+    parser.add_argument('--quiet', action='store_true', help='Reduce output to warnings, errors, and the result summary')
+    parser.add_argument('-v', '--verbose', action='store_true', help='Show INFO-level log lines on stderr')
+    parser.add_argument('--log-file', dest='log_file', metavar='FILE', help='Also append log lines to FILE, creating missing parent directories; combine with --verbose to capture INFO-level logs')
+    parser.add_argument('--no-color', action='store_true', help='Disable colored output (also honors the NO_COLOR env var)')
+    parser.add_argument('--version', action='version', version=f'DockSec {get_version()}')
+    return parser
+
+
 def main() -> None:
     """
     Main entry point for the DockSec CLI tool.
@@ -176,50 +229,12 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "doctor":
         from docksec.doctor import doctor
         sys.exit(doctor(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "completion":
+        from docksec.completion import print_completion
+        print_completion(build_parser(), sys.argv[2:])
+        return
 
-    from docksec.enums import LLMProvider
-    parser = argparse.ArgumentParser(
-        description='Docker Security Analysis Tool',
-        epilog="Other commands: 'docksec doctor' checks the local setup; "
-               "'docksec install-skill' writes AI-assistant skill files.",
-    )
-    parser.add_argument('dockerfile', nargs='?', help='Path to the Dockerfile to analyze (optional when using --image-only or --compose)')
-    parser.add_argument('-i', '--image', help='Docker image name to scan')
-    parser.add_argument('-c', '--compose', nargs='?', const='auto', help='Path to docker-compose file to scan. If no path is provided, auto-detects in current directory.')
-    parser.add_argument('--ai-only', action='store_true', help='Run only AI-based recommendations (requires Dockerfile)')
-    parser.add_argument('--scan-only', action='store_true', help='Run only Dockerfile/image scanning (requires --image)')
-    parser.add_argument('--image-only', action='store_true', help='Scan only the Docker image without Dockerfile analysis')
-    parser.add_argument('--provider', choices=LLMProvider.values(),
-                       help='LLM provider to use (default: openai, can also set LLM_PROVIDER env var)')
-    parser.add_argument('--model', help='Model name to use (e.g., gpt-4o, claude-haiku-4-5, gemini-3.8-flash, llama3.1)')
-    parser.add_argument('--compact-output', action='store_true', help='Use compact output format (less verbose)')
-    parser.add_argument('--severity', help='Comma-separated severity levels to scan for (default: CRITICAL,HIGH; or set DOCKSEC_DEFAULT_SEVERITY)')
-    parser.add_argument('--fail-on', dest='fail_on', metavar='SEVERITY', help='Exit with code 1 if any finding is at or above this severity (CRITICAL, HIGH, MEDIUM, or LOW)')
-    parser.add_argument('--format', dest='format', help='Comma-separated report formats to write: json, csv, pdf, html, markdown (default: all)')
-    parser.add_argument('--output-dir', dest='output_dir', metavar='DIR', help='Directory to write reports to (default: ~/.docksec/results or DOCKSEC_RESULTS_DIR)')
-    parser.add_argument('--json', dest='json_stdout', action='store_true', help='Print scan results as JSON to stdout (no report files unless --format is also given)')
-    parser.add_argument('--sarif', dest='sarif', action='store_true', help='Write a SARIF 2.1.0 report for GitHub Code Scanning and other SARIF-compatible tools')
-    parser.add_argument('--sbom', dest='sbom', action='store_true', help='Write a CycloneDX SBOM (.cdx.json) of the scanned image for supply-chain tooling (requires an image)')
-    parser.add_argument('--offline', dest='offline', action='store_true', default=None, help='Run without network access: use the local Trivy DB (no DB update) and skip AI analysis')
-    parser.add_argument('--fix', dest='fix', action='store_true', help='Apply the safe subset of the suggested Dockerfile changes, keep a .bak, and re-scan to show the delta. Refuses to run on a dirty git working tree unless --force is given.')
-    parser.add_argument('--dry-run', dest='dry_run', action='store_true', help='With --fix, print the diff without writing anything')
-    parser.add_argument('--force', dest='force', action='store_true', help='With --fix, apply changes even when the git working tree has uncommitted changes to the target file')
-    parser.add_argument('--no-epss', dest='no_epss', action='store_true', default=None, help='Skip the EPSS exploitation-likelihood lookup and rank findings by severity alone (only CVE IDs are ever sent; implied by --offline)')
-    parser.add_argument('--incomplete-policy', dest='incomplete_policy', choices=['warn', 'fail'], default='warn', help="What to do when a scanner could not run: 'warn' reports the gap and continues (default), 'fail' exits 3 so CI cannot pass on an incomplete scan")
-    parser.add_argument('--no-redact', dest='no_redact', action='store_true', default=None, help='Do not mask secret-looking values before sending file content to the AI provider')
-    parser.add_argument('--no-cache', dest='no_cache', action='store_true', default=None, help='Bypass the scan results cache and force a fresh scan')
-    parser.add_argument('--ignore-file', dest='ignore_file', metavar='FILE', help='Path to an ignore file listing findings to suppress (default: .docksec-ignore.yml in the current directory, if present)')
-    parser.add_argument('--baseline', dest='baseline', metavar='FILE', help='Path to a baseline file; with --fail-on, only findings not present in the baseline trigger the gate')
-    parser.add_argument('--update-baseline', dest='update_baseline', action='store_true', help='Write the current scan findings to --baseline instead of gating against it')
-    parser.add_argument('--config', dest='config_file', metavar='FILE', help='Path to a DockSec config file (default: nearest .docksec.yml, searching up to the repository root)')
-    parser.add_argument('--no-config', dest='no_config', action='store_true', help='Ignore any .docksec.yml and use only flags, environment variables, and defaults')
-    parser.add_argument('--print-config-schema', dest='print_config_schema', action='store_true', help='Print the JSON Schema for .docksec.yml to stdout and exit')
-    parser.add_argument('--quiet', action='store_true', help='Reduce output to warnings, errors, and the result summary')
-    parser.add_argument('-v', '--verbose', action='store_true', help='Show INFO-level log lines on stderr')
-    parser.add_argument('--log-file', dest='log_file', metavar='FILE', help='Also append log lines to FILE, creating missing parent directories; combine with --verbose to capture INFO-level logs')
-    parser.add_argument('--no-color', action='store_true', help='Disable colored output (also honors the NO_COLOR env var)')
-    parser.add_argument('--version', action='version', version=f'DockSec {get_version()}')
-
+    parser = build_parser()
     args = parser.parse_args()
 
     # Configure the terminal output layer before anything is printed.
@@ -245,6 +260,45 @@ def main() -> None:
     # the resolved settings below.
     file_config, config_path = _load_project_config(args, output)
     disabled_rules = [rule.strip() for rule in file_config.rules.disabled if rule.strip()]
+
+    # --export-vex turns the ignore-file waivers into an OpenVEX document and
+    # exits: there is nothing to scan, only the triage decisions to translate.
+    # It runs after the config load so an ignore_file set in .docksec.yml is
+    # the same file the scan would apply.
+    if args.export_vex:
+        import json as _json
+        from docksec import vex
+        from docksec.ignore import (IgnoreFileError, find_default_ignore_file,
+                                    load_ignore_file)
+        ignore_path = args.ignore_file or find_default_ignore_file()
+        if not ignore_path:
+            output.error("--export-vex needs an ignore file: pass "
+                         "--ignore-file FILE or add .docksec-ignore.yml")
+            sys.exit(2)
+        products = vex.product_identifiers(args.image, args.dockerfile)
+        if not products:
+            output.error("--export-vex needs a product: pass -i IMAGE or a "
+                         "Dockerfile path")
+            sys.exit(2)
+        try:
+            entries, ignore_warnings = load_ignore_file(ignore_path, strict=True)
+            document, vex_warnings = vex.build_vex_document(entries, products)
+        except IgnoreFileError as exc:
+            output.error(str(exc))
+            sys.exit(2)
+        for warning in ignore_warnings + vex_warnings:
+            output.warn(warning)
+        try:
+            with open(args.export_vex, 'w', encoding='utf-8') as handle:
+                _json.dump(document, handle, indent=2)
+                handle.write("\n")
+        except OSError as exc:
+            output.error(f"Cannot write OpenVEX document to "
+                         f"'{args.export_vex}': {exc}")
+            sys.exit(2)
+        output.success(f"Wrote {len(document['statements'])} VEX statement(s) "
+                       f"from {ignore_path} to {args.export_vex}")
+        return
 
     # Set provider and model from CLI args if provided (overrides env vars)
     if args.provider:
@@ -339,6 +393,10 @@ def main() -> None:
         output.error("--update-baseline requires --baseline FILE")
         sys.exit(2)
 
+    if args.sbom_format and not args.sbom:
+        output.error("--sbom-format requires --sbom")
+        sys.exit(2)
+
     # --fix edits a Dockerfile in place, so it needs one. Compose changes alter
     # runtime topology and are deliberately never applied automatically.
     if args.fix:
@@ -373,6 +431,7 @@ def main() -> None:
         print("  docksec --ai-only Dockerfile                # AI analysis only")
         print("  docksec doctor                              # Check the local setup")
         print("  docksec install-skill                       # Install AI-assistant skill files")
+        print("  docksec completion bash                     # Print a shell completion script")
         sys.exit(2)
     
     # Validate that the Dockerfile exists (if provided)
@@ -453,7 +512,6 @@ def main() -> None:
         mode_desc = f"{mode_desc} (offline)"
 
     from docksec.config_manager import get_config
-    from docksec.enums import LLMProvider
 
     output.banner(get_version(), mode_desc)
     if config_path:
@@ -661,7 +719,9 @@ def main() -> None:
                 if run_compose_analysis or not args.image:
                     output.warn("--sbom needs a single image (-i); skipping SBOM for this run.")
                 else:
-                    sbom_path = _generate_sbom_report(scanner)
+                    sbom_path = _generate_sbom_report(
+                        scanner, args.sbom_format or "cyclonedx"
+                    )
                     if sbom_path:
                         report_paths["sbom"] = sbom_path
 
@@ -909,19 +969,23 @@ def _generate_sarif_report(scanner, results):
     return generator.generate_sarif_report(results, tool_version=get_version())
 
 
-def _generate_sbom_report(scanner):
-    """Generate a CycloneDX SBOM for the scanned image and return its path.
+def _generate_sbom_report(scanner, sbom_format):
+    """Generate an SBOM for the scanned image and return its path.
 
-    The BOM is produced by Trivy via the scanner (full package inventory) and
+    The SBOM is produced by Trivy via the scanner (full package inventory) and
     written by ReportGenerator with DockSec stamped into the tool metadata.
     Returns an empty string if the image could not be inventoried.
     """
     from docksec.report_generator import ReportGenerator
 
-    sbom_json = scanner.generate_sbom()
+    sbom_json = scanner.generate_sbom(sbom_format)
     if not sbom_json:
         return ""
     generator = ReportGenerator(scanner.image_name or "docksec_report", scanner.RESULTS_DIR)
+    if sbom_format == "spdx":
+        return generator.generate_spdx_report(
+            sbom_json, tool_version=get_version()
+        )
     return generator.generate_cyclonedx_report(sbom_json, tool_version=get_version())
 
 
